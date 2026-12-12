@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 
 import 'package:flutter/foundation.dart';
 import 'package:material_ui/material_ui.dart';
@@ -35,6 +36,52 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
   }
 
   final List<RouteDecoder> _activePages = <RouteDecoder>[];
+
+  /// Strict FIFO of pending navigation actions. Appending is O(1) and the
+  /// cost of one navigation never depends on the total number of routes or
+  /// controllers registered in the app.
+  final Queue<Future<void> Function()> _navigationQueue =
+      Queue<Future<void> Function()>();
+
+  /// Whether the queue pump is running.
+  bool _navigationPumping = false;
+
+  /// Serializes history-mutating navigation calls in strict call order.
+  ///
+  /// The first action starts synchronously, preserving the historical
+  /// "navigation is applied before the next line of caller code" behavior
+  /// when no middleware suspends it. Every later call is appended and runs
+  /// only after the previous action fully finished its (possibly awaited)
+  /// middleware/stack work. The route's pop-result completer is never awaited
+  /// here, so the queue cannot deadlock.
+  Future<void> _enqueue(Future<void> Function() action) {
+    final completer = Completer<void>();
+    _navigationQueue.add(() => Future.sync(action).then(
+          completer.complete,
+          onError: completer.completeError,
+        ));
+    _pumpNavigationQueue();
+    return completer.future;
+  }
+
+  void _pumpNavigationQueue() {
+    if (_navigationPumping) return;
+    _navigationPumping = true;
+    Future<void> pump() async {
+      while (_navigationQueue.isNotEmpty) {
+        final action = _navigationQueue.removeFirst();
+        try {
+          await action();
+        } catch (_) {
+          // Keep draining subsequent navigations even if one failed.
+        }
+      }
+      _navigationPumping = false;
+    }
+
+    pump();
+  }
+
   final PopMode backButtonPopMode;
   final PreventDuplicateHandlingMode preventDuplicateHandlingMode;
 
@@ -70,6 +117,26 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
 
   RouteDecoder matchRoute(String name, {PageSettings? arguments}) {
     return _routeTree.matchRoute(name, arguments: arguments);
+  }
+
+  /// Returns [target] preserving the [origin] navigation payload.
+  ///
+  /// The target's branch is re-decoded with the origin [PageSettings] so that
+  /// both the arguments object and the query/path parameters survive a
+  /// middleware redirect. The target path itself is taken from [target].
+  RouteDecoder _carryPageSettings(
+    RouteDecoder target,
+    PageSettings? origin,
+  ) {
+    if (origin == null) return target;
+    final targetName = target.pageSettings?.name ?? target.route?.name;
+    if (targetName == null) return target;
+    final carried = _getRouteDecoder(
+      PageSettings(Uri.parse(targetName), origin.arguments)..params.addAll(
+        origin.params,
+      ),
+    );
+    return carried ?? target;
   }
 
   // GlobalKey<NavigatorState> get navigatorKey => Get.key;
@@ -111,6 +178,16 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     var iterator = config;
     for (var item in middlewares) {
       var redirectRes = await item.redirectDelegate(iterator);
+
+      // A redirect commonly builds its target through
+      // `RouteDecoder.fromRoute(target)`, which carries a brand new
+      // PageSettings and therefore drops the original arguments and
+      // parameters. Re-attach the caller's settings so a parameterised
+      // middle page forwards its data to the next page.
+      if (redirectRes != null &&
+          !identical(redirectRes.pageSettings, config.pageSettings)) {
+        redirectRes = _carryPageSettings(redirectRes, config.pageSettings);
+      }
 
       if (redirectRes == null) {
         config.route?.completer?.complete();
@@ -183,7 +260,15 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
       if (originalEntryIndex >= 0) {
         switch (preventDuplicateHandlingMode) {
           case PreventDuplicateHandlingMode.popUntilOriginalRoute:
-            popModeUntil(config.pageSettings!.name, popMode: PopMode.page);
+            var iterator = currentConfiguration;
+            while (_canPop(PopMode.page) && iterator != null) {
+              if (iterator.pageSettings?.name == config.pageSettings!.name) {
+                break;
+              }
+              await _pop(PopMode.page, null);
+              iterator = currentConfiguration;
+            }
+            notifyListeners();
             break;
           case PreventDuplicateHandlingMode.reorderRoutes:
             await _unsafeHistoryRemoveAt(originalEntryIndex, null);
@@ -330,16 +415,24 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
 
   @override
   Future<void> goToUnknownPage([bool clearPages = false]) async {
+    return _enqueue(() async {
+      await _goToUnknownPage(clearPages);
+    });
+  }
+
+  Future<void> _goToUnknownPage(bool clearPages) async {
     if (clearPages) _activePages.clear();
 
     final pageSettings = _buildPageSettings(notFoundRoute.name);
     final routeDecoder = _getRouteDecoder(pageSettings);
 
-    _push(routeDecoder!);
+    await _applyPush(routeDecoder!);
   }
 
-  @protected
-  void _popWithResult<T>([T? result]) {
+  /// Removes the last history entry. Must only be called from inside an
+  /// already enqueued navigation action, never directly from public code.
+  void _removeLast<T>([T? result]) {
+    if (_activePages.isEmpty) return;
     final completer = _activePages.removeLast().route?.completer;
     if (completer?.isCompleted == false) completer!.complete(result);
   }
@@ -354,12 +447,14 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
   }) async {
     final args = _buildPageSettings(page, arguments);
     final route = _getRouteDecoder<T>(args);
-    if (route != null) {
-      return _push<T>(route);
-    } else {
-      goToUnknownPage();
+    if (route == null) {
+      await _enqueue(() => _goToUnknownPage(false));
+      return null;
     }
-    return null;
+    await _enqueue(() async {
+      await _applyPush<T>(route);
+    });
+    return route.route?.completer?.future as T?;
   }
 
   @override
@@ -383,11 +478,6 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
         PreventDuplicateHandlingMode.reorderRoutes,
   }) async {
     routeName ??= _cleanRouteName("/${page.runtimeType}");
-    // if (preventDuplicateHandlingMode ==
-    //PreventDuplicateHandlingMode.Recreate) {
-    //   routeName = routeName + page.hashCode.toString();
-    // }
-
     final getPage = GetPage<T>(
       name: routeName,
       opaque: opaque ?? true,
@@ -403,12 +493,31 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
       preventDuplicateHandlingMode: preventDuplicateHandlingMode,
     );
 
-    _routeTree.addRoute(getPage);
-    final args = _buildPageSettings(routeName, arguments);
-    final route = _getRouteDecoder<T>(args);
-    final result = await _push<T>(route!, rebuildStack: rebuildStack);
-    _routeTree.removeRoute(getPage);
-    return result;
+    RouteDecoder? decoded;
+    await _enqueue(() async {
+      _routeTree.addRoute(getPage);
+      try {
+        final args = _buildPageSettings(routeName!, arguments);
+        decoded = _getRouteDecoder<T>(args);
+        if (decoded != null) {
+          await _applyPush<T>(decoded!, rebuildStack: rebuildStack);
+          // Dynamic routes must stay registered until the page route is
+          // built (and later popped), because GetPage.createRoute re-matches
+          // against the route tree during navigation. Remove it when the
+          // pushed entry leaves the stack instead of immediately.
+          final pushed = decoded!;
+          pushed.route?.completer?.future.whenComplete(() {
+            if (!_activePages.contains(pushed)) {
+              _routeTree.removeRoute(getPage);
+            }
+          });
+        } else {
+          _routeTree.removeRoute(getPage);
+        }
+      } finally {
+      }
+    });
+    return decoded?.route?.completer?.future as T?;
   }
 
   @override
@@ -444,7 +553,11 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     );
 
     final args = _buildPageSettings(routeName, arguments);
-    return _replace(args, route);
+    RouteDecoder? activePage;
+    await _enqueue(() async {
+      activePage = await _applyReplace(args, route);
+    });
+    return activePage?.route?.completer?.future as T?;
   }
 
   @override
@@ -464,30 +577,35 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     bool showCupertinoParallax = true,
     double Function(BuildContext context)? gestureWidth,
   }) async {
-    routeName ??= _cleanRouteName("/${page.runtimeType}");
-    final route = GetPage<T>(
-      name: routeName,
-      opaque: opaque,
-      page: page,
-      gestureWidth: gestureWidth,
-      showCupertinoParallax: showCupertinoParallax,
-      popGesture: popGesture ?? Get.defaultPopGesture,
-      transition: transition ?? Get.defaultTransition,
-      curve: curve ?? Get.defaultTransitionCurve,
-      fullscreenDialog: fullscreenDialog,
-      bindings: bindings,
-      transitionDuration: duration ?? Get.defaultTransitionDuration,
-    );
+    RouteDecoder? activePage;
+    await _enqueue(() async {
+      routeName ??= _cleanRouteName("/${page.runtimeType}");
+      final route = GetPage<T>(
+        name: routeName!,
+        opaque: opaque,
+        page: page,
+        gestureWidth: gestureWidth,
+        showCupertinoParallax: showCupertinoParallax,
+        popGesture: popGesture ?? Get.defaultPopGesture,
+        transition: transition ?? Get.defaultTransition,
+        curve: curve ?? Get.defaultTransitionCurve,
+        fullscreenDialog: fullscreenDialog,
+        bindings: bindings,
+        transitionDuration: duration ?? Get.defaultTransitionDuration,
+      );
 
-    final args = _buildPageSettings(routeName, arguments);
+      final args = _buildPageSettings(routeName!, arguments);
 
-    final newPredicate = predicate ?? (route) => false;
+      final newPredicate = predicate ?? (route) => false;
 
-    while (_activePages.length > 1 && !newPredicate(_activePages.last.route!)) {
-      _popWithResult();
-    }
+      while (_activePages.length > 1 &&
+          !newPredicate(_activePages.last.route!)) {
+        _removeLast();
+      }
 
-    return _replace(args, route);
+      activePage = await _applyReplace(args, route);
+    });
+    return activePage?.route?.completer?.future as T?;
   }
 
   @override
@@ -498,15 +616,20 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     String? id,
     Map<String, String>? parameters,
   }) async {
-    final args = _buildPageSettings(newRouteName, arguments);
-    final route = _getRouteDecoder<T>(args);
-    if (route == null) return null;
+    RouteDecoder? activePage;
+    await _enqueue(() async {
+      final args = _buildPageSettings(newRouteName, arguments);
+      final route = _getRouteDecoder<T>(args);
+      if (route == null) return;
 
-    while (_activePages.length > 1) {
-      _activePages.removeLast();
-    }
+      while (_activePages.length > 1) {
+        _activePages.removeLast();
+      }
 
-    return _replaceNamed(route);
+      activePage = route;
+      await _applyReplaceNamed<T>(route);
+    });
+    return activePage?.route?.completer?.future as T?;
   }
 
   @override
@@ -520,14 +643,17 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     final args = _buildPageSettings(page, arguments);
     final route = _getRouteDecoder<T>(args);
     if (route == null) return null;
+    await _enqueue(() async {
+      final newPredicate = predicate ?? (route) => false;
 
-    final newPredicate = predicate ?? (route) => false;
+      while (_activePages.length > 1 &&
+          !newPredicate(_activePages.last.route!)) {
+        _activePages.removeLast();
+      }
 
-    while (_activePages.length > 1 && !newPredicate(_activePages.last.route!)) {
-      _activePages.removeLast();
-    }
-
-    return _push(route);
+      await _applyPush(route);
+    });
+    return route.route?.completer?.future as T?;
   }
 
   @override
@@ -540,8 +666,11 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     final args = _buildPageSettings(page, arguments);
     final route = _getRouteDecoder<T>(args);
     if (route == null) return null;
-    _popWithResult();
-    return _push<T>(route);
+    await _enqueue(() async {
+      _removeLast();
+      await _applyPush<T>(route);
+    });
+    return route.route?.completer?.future as T?;
   }
 
   @override
@@ -551,16 +680,17 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     Object? data,
   ]) async {
     final arguments = _buildPageSettings(page, data);
-
     final route = _getRouteDecoder<T>(arguments);
-
     if (route == null) return null;
+    await _enqueue(() async {
+      while (_activePages.isNotEmpty &&
+          !predicate(_activePages.last.route!)) {
+        _removeLast();
+      }
 
-    while (_activePages.isNotEmpty && !predicate(_activePages.last.route!)) {
-      _popWithResult();
-    }
-
-    return _push<T>(route);
+      await _applyPush<T>(route);
+    });
+    return route.route?.completer?.future as T?;
   }
 
   @override
@@ -569,31 +699,41 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     bool Function(GetPage) predicate, [
     Object? arguments,
   ]) async {
-    while (_activePages.isNotEmpty && !predicate(_activePages.last.route!)) {
-      _popWithResult();
-    }
-
-    return to<T>(page, arguments: arguments);
+    final routeName = _cleanRouteName("/${page.runtimeType}");
+    final getPage = GetPage<T>(
+      name: routeName,
+      opaque: true,
+      page: page,
+      popGesture: Get.defaultPopGesture,
+      transition: Get.defaultTransition,
+      curve: Get.defaultTransitionCurve,
+      showCupertinoParallax: true,
+    );
+    _routeTree.addRoute(getPage);
+    final args = _buildPageSettings(routeName, arguments);
+    final route = _getRouteDecoder<T>(args)!;
+    await _enqueue(() async {
+      while (_activePages.isNotEmpty &&
+          !predicate(_activePages.last.route!)) {
+        _removeLast();
+      }
+      await _applyPush<T>(route);
+      route.route?.completer?.future.whenComplete(
+        () => _routeTree.removeRoute(getPage),
+      );
+    });
+    return route.route?.completer?.future as T?;
   }
 
   @override
-  void removeRoute<T>(String name) {
-    _activePages.remove(RouteDecoder.fromRoute(name));
+  Future<void> removeRoute<T>(String name) {
+    return _enqueue(() async {
+      _activePages.remove(RouteDecoder.fromRoute(name));
+    });
   }
 
   bool get canBack {
     return _activePages.length > 1;
-  }
-
-  void _checkIfCanBack() {
-    assert(() {
-      if (!canBack) {
-        final last = _activePages.last;
-        final name = last.route?.name;
-        throw 'The page $name cannot be popped';
-      }
-      return true;
-    }());
   }
 
   @override
@@ -605,8 +745,11 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     final args = _buildPageSettings(page, arguments);
     final route = _getRouteDecoder<R>(args);
     if (route == null) return null;
-    _popWithResult<T>(result);
-    return _push<R>(route);
+    await _enqueue(() async {
+      _removeLast<T>(result);
+      await _applyPush<R>(route);
+    });
+    return route.route?.completer?.future as R?;
   }
 
   /// Removes routes according to [PopMode]
@@ -617,55 +760,59 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     String fullRoute, {
     PopMode popMode = PopMode.history,
   }) async {
-    // remove history or page entries until you meet route
-    var iterator = currentConfiguration;
-    while (_canPop(popMode) && iterator != null) {
-      //the next line causes wasm compile error if included in the while loop
-      //https://github.com/flutter/flutter/issues/140110
-      if (iterator.pageSettings?.name == fullRoute) {
-        break;
+    return _enqueue(() async {
+      // remove history or page entries until you meet route
+      var iterator = currentConfiguration;
+      while (_canPop(popMode) && iterator != null) {
+        if (iterator.pageSettings?.name == fullRoute) {
+          break;
+        }
+        await _pop(popMode, null);
+        // replace iterator
+        iterator = currentConfiguration;
       }
-      await _pop(popMode, null);
-      // replace iterator
-      iterator = currentConfiguration;
-    }
-    notifyListeners();
+      notifyListeners();
+    });
   }
 
   @override
-  void backUntil(bool Function(GetPage) predicate) {
-    while (_activePages.length > 1 && !predicate(_activePages.last.route!)) {
-      _popWithResult();
-    }
+  Future<void> backUntil(bool Function(GetPage) predicate) {
+    return _enqueue(() async {
+      while (_activePages.length > 1 &&
+          !predicate(_activePages.last.route!)) {
+        _removeLast();
+      }
 
-    notifyListeners();
+      notifyListeners();
+    });
   }
 
-  Future<T?> _replace<T>(PageSettings arguments, GetPage<T> page) async {
+  Future<RouteDecoder?> _applyReplace<T>(
+    PageSettings arguments,
+    GetPage<T> page,
+  ) async {
     final index = _activePages.length > 1 ? _activePages.length - 1 : 0;
     _routeTree.addRoute(page);
 
     final activePage = _getRouteDecoder(arguments);
+    if (activePage == null) return null;
 
-    // final activePage = _configureRouterDecoder<T>(route!, arguments);
-
-    _activePages[index] = activePage!;
-
-    notifyListeners();
-    final result = await activePage.route?.completer?.future as Future<T?>?;
-    _routeTree.removeRoute(page);
-
-    return result;
-  }
-
-  Future<T?> _replaceNamed<T>(RouteDecoder activePage) async {
-    final index = _activePages.length > 1 ? _activePages.length - 1 : 0;
-    // final activePage = _configureRouterDecoder<T>(page, arguments);
     _activePages[index] = activePage;
 
     notifyListeners();
-    final result = await activePage.route?.completer?.future as Future<T?>?;
-    return result;
+    // Keep dynamically added routes until the replacement route completes,
+    // because createRoute re-matches the tree while the page is alive.
+    activePage.route?.completer?.future.whenComplete(
+      () => _routeTree.removeRoute(page),
+    );
+    return activePage;
+  }
+
+  Future<void> _applyReplaceNamed<T>(RouteDecoder activePage) async {
+    final index = _activePages.length > 1 ? _activePages.length - 1 : 0;
+    _activePages[index] = activePage;
+
+    notifyListeners();
   }
 
   /// Takes a route [name] String generated by [to], [off], [offAll]
@@ -728,9 +875,15 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     return decoder;
   }
 
-  Future<T?> _push<T>(RouteDecoder decoder, {bool rebuildStack = true}) async {
+  /// Applies [decoder] to the history. Completes once the stack has been
+  /// mutated (middleware included), independently of the route's result
+  /// completer, so the navigation queue can proceed immediately.
+  Future<void> _applyPush<T>(
+    RouteDecoder decoder, {
+    bool rebuildStack = true,
+  }) async {
     var res = await runMiddleware(decoder);
-    if (res == null) return null;
+    if (res == null) return;
     // final res = mid ?? decoder;
     // if (res == null) res = decoder;
 
@@ -756,7 +909,7 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
           break;
         case PreventDuplicateHandlingMode.popUntilOriginalRoute:
           while (_activePages.last == onStackPage) {
-            _popWithResult();
+            _removeLast();
           }
           break;
         case PreventDuplicateHandlingMode.recreate:
@@ -767,19 +920,18 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     if (rebuildStack) {
       notifyListeners();
     }
-
-    return decoder.route?.completer?.future as Future<T?>?;
   }
 
   @override
   Future<void> setNewRoutePath(RouteDecoder configuration) async {
-    final page = configuration.route;
-    if (page == null) {
-      goToUnknownPage();
-      return;
-    } else {
-      _push(configuration);
-    }
+    return _enqueue(() async {
+      final page = configuration.route;
+      if (page == null) {
+        return _goToUnknownPage(false);
+      } else {
+        await _applyPush(configuration);
+      }
+    });
   }
 
   @override
@@ -807,20 +959,40 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     final wasPopup = await handlePopupRoutes(result: result);
     if (wasPopup) return true;
 
-    if (_canPop(popMode ?? backButtonPopMode)) {
-      await _pop(popMode ?? backButtonPopMode, result);
-      notifyListeners();
-      return true;
-    }
+    var didPop = false;
+    await _enqueue(() async {
+      if (_canPop(popMode ?? backButtonPopMode)) {
+        await _pop(popMode ?? backButtonPopMode, result);
+        notifyListeners();
+        didPop = true;
+        return;
+      }
 
-    return super.popRoute();
+      didPop = await super.popRoute();
+    });
+    return didPop;
   }
 
   @override
-  void back<T>([T? result]) {
-    _checkIfCanBack();
-    _popWithResult<T>(result);
-    notifyListeners();
+  Future<void> back<T>([T? result]) {
+    return _enqueue(() async {
+      if (_activePages.length <= 1) return;
+      final nav = navigatorKey.currentState;
+      if (nav != null) {
+        Route<dynamic>? currentRoute;
+        nav.popUntil((route) {
+          currentRoute = route;
+          return true;
+        });
+        if (currentRoute is PopupRoute) {
+          nav.pop<T>(result);
+          return;
+        }
+      }
+      final completer = _activePages.removeLast().route?.completer;
+      if (completer?.isCompleted == false) completer!.complete(result);
+      notifyListeners();
+    });
   }
 
   bool _onPopVisualRoute(Route<dynamic> route, dynamic result) {
@@ -828,18 +1000,12 @@ class GetDelegate extends RouterDelegate<RouteDecoder>
     if (!didPop) {
       return false;
     }
-    _popWithResult(result);
-    // final settings = route.settings;
-    // if (settings is GetPage) {
-    //   final config = _activePages.cast<RouteDecoder?>().firstWhere(
-    //         (element) => element?.route == settings,
-    //         orElse: () => null,
-    //       );
-    //   if (config != null) {
-    //     _removeHistoryEntry(config, result);
-    //   }
-    // }
-    notifyListeners();
+    // Fire-and-forget through the same serialized queue so a visual pop
+    // cannot interleave with an in-flight (middleware-delayed) navigation.
+    _enqueue(() async {
+      _removeLast(result);
+      notifyListeners();
+    });
     //return !route.navigator!.userGestureInProgress;
     return true;
   }

@@ -691,7 +691,7 @@ extension GetNavigationExt on GetInterface {
   /// or also like this:
   /// `Get.until((route) => !Get.isDialogOpen())`, to make sure the
   /// dialog is closed
-  void until(bool Function(GetPage<dynamic>) predicate, {String? id}) {
+  Future<void> until(bool Function(GetPage<dynamic>) predicate, {String? id}) {
     // if (key.currentState.mounted) // add this if appear problems on future with route navigate
     // when widget don't mounted
     return searchDelegate(id).backUntil(predicate);
@@ -769,7 +769,7 @@ extension GetNavigationExt on GetInterface {
   ///
   /// [id] is for when you are using nested navigation,
   /// as explained in documentation
-  void removeRoute(String name, {String? id}) {
+  Future<void> removeRoute(String name, {String? id}) {
     return searchDelegate(id).removeRoute(name);
   }
 
@@ -834,7 +834,12 @@ extension GetNavigationExt on GetInterface {
   ///
   /// It has the advantage of not needing context, so you can call
   /// from your business logic.
-  void back<T>({T? result, bool canPop = true, int times = 1, String? id}) {
+  Future<void> back<T>({
+    T? result,
+    bool canPop = true,
+    int times = 1,
+    String? id,
+  }) {
     if (times < 1) {
       times = 1;
     }
@@ -845,35 +850,18 @@ extension GetNavigationExt on GetInterface {
     // so overlays (and sheets on the root page) never closed.
     if (times == 1 && isSnackbarOpen) {
       closeCurrentSnackbar();
-      return;
+      return Future<void>.value();
     }
 
     if (times > 1) {
       var count = 0;
       return searchDelegate(id).backUntil((route) => count++ == times);
     } else {
-      if (canPop) {
-        final delegate = searchDelegate(id);
-        final nav = delegate.navigatorKey.currentState;
-        if (nav != null) {
-          Route<dynamic>? currentRoute;
-          nav.popUntil((route) {
-            currentRoute = route;
-            return true;
-          });
-          if (currentRoute is PopupRoute) {
-            return nav.pop<T>(result);
-          }
-        }
-        if (delegate.canBack == true) {
-          return delegate.back<T>(result);
-        }
-        if (nav?.canPop() == true) {
-          return nav!.pop<T>(result);
-        }
-      } else {
-        return searchDelegate(id).back<T>(result);
-      }
+      // Route every request through the delegate's serialized queue. It
+      // inspects the navigator and history at execution time, so a back()
+      // issued while pushes are still pending is no longer dropped or
+      // applied against the wrong (not yet built) stack.
+      return searchDelegate(id).back<T>(result);
     }
   }
 

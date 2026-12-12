@@ -147,13 +147,13 @@ mixin IGetNavigation {
     Object? arguments,
   ]);
 
-  void removeRoute<T>(String name);
+  Future<void> removeRoute<T>(String name);
 
-  void back<T>([T? result]);
+  Future<void> back<T>([T? result]);
 
   Future<R?> backAndtoNamed<T, R>(String page, {T? result, Object? arguments});
 
-  void backUntil(bool Function(GetPage) predicate);
+  Future<void> backUntil(bool Function(GetPage) predicate);
 
   void goToUnknownPage([bool clearPages = true]);
 }

@@ -170,7 +170,16 @@ class Notifier {
   static Notifier? _instance;
   static Notifier get instance => _instance ??= Notifier._();
 
-  NotifyData? _notifyData;
+  /// Tracks the reactive scope of every observer currently building.
+  ///
+  /// Observers can be nested (an `Obx` building another `Obx`), so a single
+  /// field is not enough: the inner build would overwrite the outer scope and
+  /// its reads would be attributed to the wrong widget. A stack restores the
+  /// enclosing scope when the inner build returns.
+  final List<NotifyData> _scopeStack = <NotifyData>[];
+
+  NotifyData? get _notifyData =>
+      _scopeStack.isEmpty ? null : _scopeStack.last;
 
   void add(VoidCallback listener) {
     _notifyData?.disposers.add(listener);
@@ -185,13 +194,18 @@ class Notifier {
   }
 
   T append<T>(NotifyData data, T Function() builder) {
-    _notifyData = data;
-    final result = builder();
-    if (data.disposers.isEmpty && data.throwException) {
-      throw const ObxError();
+    _scopeStack.add(data);
+    try {
+      final result = builder();
+      if (data.disposers.isEmpty && data.throwException) {
+        throw const ObxError();
+      }
+      return result;
+    } finally {
+      // Restore the enclosing scope immediately so any reactive read after
+      // the inner build (including disposer wiring) is attributed correctly.
+      _scopeStack.removeLast();
     }
-    _notifyData = null;
-    return result;
   }
 }
 

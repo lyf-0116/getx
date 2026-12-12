@@ -39,6 +39,7 @@ extension ResetInstance on GetInterface {
     //  if (clearFactory) _factory.clear();
     // deleteAll(force: true);
     if (clearRouteBindings) RouterReportManager.instance.clearRouteKeys();
+    Inst._asyncInFlight.clear();
     Inst._singl.clear();
 
     return true;
@@ -51,6 +52,12 @@ extension Inst on GetInterface {
   /// Holds references to every registered Instance when using
   /// `Get.put()`
   static final Map<String, _InstanceBuilderFactory> _singl = {};
+
+  /// In-flight asynchronous builds started by [putAsync], keyed the same way
+  /// as [_singl]. A single entry guarantees the async builder runs once even
+  /// when the same dependency is requested repeatedly while it is still
+  /// initializing. The entry is removed as soon as the instance is registered.
+  static final Map<String, Future<void>> _asyncInFlight = {};
 
   /// Holds a reference to every registered callback when using
   /// `Get.lazyPut()`
@@ -80,6 +87,53 @@ extension Inst on GetInterface {
         name: tag,
         permanent: permanent,
         builder: (() => dependency));
+    return find<S>(tag: tag);
+  }
+
+  /// Registers an asynchronously built singleton.
+  ///
+  /// The [builder] is invoked once even if several callers request the same
+  /// type (or [tag]) while the first build is still in flight: every caller
+  /// receives the same future and therefore the same, fully initialized
+  /// instance. This removes the "controller used before its async
+  /// initialization finished" race when a page is entered very quickly.
+  Future<S> putAsync<S>(
+    AsyncInstanceBuilderCallback<S> builder, {
+    String? tag,
+    bool permanent = false,
+  }) {
+    final key = _getKey(S, tag);
+    final pending = _asyncInFlight[key];
+    if (pending != null) {
+      return pending.then((_) => find<S>(tag: tag));
+    }
+    if (isRegistered<S>(tag: tag)) {
+      return Future.value(find<S>(tag: tag));
+    }
+
+    late final Future<S> result;
+    final flight = Future.sync(builder).then((instance) {
+      // Publish only after construction completes, so synchronous readers
+      // can never observe a half-initialized controller.
+      put<S>(instance, tag: tag, permanent: permanent);
+      return instance;
+    }).whenComplete(() {
+      _asyncInFlight.remove(key);
+    });
+    _asyncInFlight[key] = flight;
+    result = flight;
+    return result;
+  }
+
+  /// Awaits the registered instance, completing once an in-flight
+  /// asynchronous initialization (see [putAsync]) is done and the controller
+  /// is ready to be used.
+  Future<S> findAsync<S>({String? tag}) async {
+    final key = _getKey(S, tag);
+    final pending = _asyncInFlight[key];
+    if (pending != null) {
+      await pending;
+    }
     return find<S>(tag: tag);
   }
 

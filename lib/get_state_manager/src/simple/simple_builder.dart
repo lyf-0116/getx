@@ -98,11 +98,14 @@ mixin StatelessObserverComponent on StatelessElement {
   List<Disposer>? disposers = <Disposer>[];
 
   void getUpdate() {
-    // if (disposers != null && !dirty) {
-    //   markNeedsBuild();
-    // }
     if (disposers != null) {
-      scheduleMicrotask(markNeedsBuild);
+      // Mark the element immediately instead of deferring to a microtask.
+      // Flutter coalesces duplicate build requests through the element
+      // `dirty` flag, so observers that read several variables still rebuild
+      // exactly once. A deferred request, on the other hand, can land while
+      // the element is already rebuilding (nested Obx / list rebuilds) and be
+      // silently dropped, leaving some widgets showing stale state.
+      markNeedsBuild();
     }
   }
 
